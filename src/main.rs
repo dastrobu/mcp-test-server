@@ -8,12 +8,13 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::service::RequestContext;
 use rmcp::service::RoleServer;
+use rmcp::service::SubscriptionContext;
 use rmcp::{
     handler::server::{tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResult, ErrorCode, ErrorData, Implementation,
-        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo,
-        ServerNotification, ToolListChangedNotification,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, ErrorData,
+        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        ServerNotification, SubscriptionFilter, ToolListChangedNotification,
     },
     ServerHandler, ServiceExt,
 };
@@ -147,6 +148,9 @@ pub struct FailingMcpServer {
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
     pub dynamic_tools: Arc<RwLock<HashMap<String, ToolDefinition>>>,
+    /// Signals open `subscriptions/listen` streams (MCP 2026-07-28) that the
+    /// tool list changed. Legacy sessions are notified through their peer.
+    pub tool_list_changed: tokio::sync::broadcast::Sender<()>,
 }
 
 #[rmcp::tool_router]
@@ -155,6 +159,7 @@ impl FailingMcpServer {
         Self {
             tool_router: Self::tool_router(),
             dynamic_tools: Arc::new(RwLock::new(HashMap::new())),
+            tool_list_changed: tokio::sync::broadcast::channel(16).0,
         }
     }
 
@@ -230,7 +235,7 @@ impl FailingMcpServer {
 
         eprintln!("add_tool: Added tool '{}'", params.0.name);
 
-        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
             "got input...",
         )]))
     }
@@ -248,7 +253,7 @@ impl FailingMcpServer {
 
         eprintln!("remove_tool: Removed tool '{}'", name);
 
-        Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
             "tool removed",
         )]))
     }
@@ -271,7 +276,7 @@ impl FailingMcpServer {
             });
         }
 
-        let mut items: Vec<rmcp::model::Content> = Vec::new();
+        let mut items: Vec<rmcp::model::ContentBlock> = Vec::new();
         let mut text_counter = 0u32;
         let mut image_counter = 0u32;
 
@@ -279,7 +284,7 @@ impl FailingMcpServer {
             match ct {
                 ContentType::Text => {
                     text_counter += 1;
-                    items.push(rmcp::model::Content::text(format!(
+                    items.push(rmcp::model::ContentBlock::text(format!(
                         "This is text item #{}",
                         text_counter
                     )));
@@ -289,7 +294,7 @@ impl FailingMcpServer {
                     // Return a small PNG image
                     let bytes = include_bytes!("../assets/mcp.png");
                     let data = BASE64.encode(bytes);
-                    items.push(rmcp::model::Content::image(data, "image/png"));
+                    items.push(rmcp::model::ContentBlock::image(data, "image/png"));
                 }
             }
         }
@@ -350,8 +355,7 @@ impl FailingMcpServer {
 
         eprintln!("get_image: Returning {} image", mime_type);
 
-        // Build the content with optional annotations
-        let mut content = rmcp::model::Content::image(data, mime_type);
+        let mut annotations: Option<rmcp::model::Annotations> = None;
 
         if let Some(audience_list) = audience {
             let roles: Vec<rmcp::model::Role> = audience_list
@@ -361,26 +365,31 @@ impl FailingMcpServer {
                     Audience::Assistant => rmcp::model::Role::Assistant,
                 })
                 .collect();
-            content = content.with_audience(roles);
+            annotations = Some(annotations.unwrap_or_default().with_audience(roles));
         }
 
         if let Some(p) = priority {
-            content = content.with_priority(p);
+            annotations = Some(annotations.unwrap_or_default().with_priority(p));
         }
 
-        Ok(CallToolResult::success(vec![content]))
+        let mut image = rmcp::model::ImageContent::new(data, mime_type);
+        if let Some(annotations) = annotations {
+            image = image.with_annotations(annotations);
+        }
+
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::Image(image)]))
     }
 }
 
 #[rmcp::tool_handler]
 impl ServerHandler for FailingMcpServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut caps = ServerCapabilities::builder().enable_tools().build();
         if let Some(tools) = &mut caps.tools {
             tools.list_changed = Some(true);
         }
 
-        ServerInfo::new(caps)
+        ServerConfig::new(caps)
             .with_server_info(Implementation::new(
                 "mcp-test-server",
                 env!("CARGO_PKG_VERSION"),
@@ -398,8 +407,34 @@ struct DynamicProxy {
 }
 
 impl ServerHandler for DynamicProxy {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         self.inner.get_info()
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(requested.supported_by(&self.get_info().capabilities))
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let mut tool_list_changed = self.inner.tool_list_changed.subscribe();
+        loop {
+            tokio::select! {
+                _ = context.cancelled() => return Ok(()),
+                changed = tool_list_changed.recv() => match changed {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        eprintln!("Sending tools/list_changed on subscription {:?}", context.sink().id());
+                        if let Err(error) = context.sink().notify_tool_list_changed().await {
+                            eprintln!("Failed to send subscription notification: {error}");
+                            return Ok(());
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+            }
+        }
     }
 
     async fn list_tools(
@@ -429,7 +464,7 @@ impl ServerHandler for DynamicProxy {
         &self,
         params: CallToolRequestParams,
         req: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         let name = params.name.clone();
         let req_clone = req.clone();
 
@@ -439,15 +474,22 @@ impl ServerHandler for DynamicProxy {
         match result {
             Ok(res) => {
                 if name == "add_tool" || name == "remove_tool" {
-                    eprintln!("Sending tools/list_changed notification");
-                    if let Err(e) = req_clone
-                        .peer
-                        .send_notification(ServerNotification::ToolListChangedNotification(
-                            ToolListChangedNotification::default(),
-                        ))
-                        .await
-                    {
-                        eprintln!("Failed to send notification: {:?}", e);
+                    // No receivers just means no open subscription.
+                    self.inner.tool_list_changed.send(()).ok();
+                    // MCP 2026-07-28 removed unsolicited change notifications:
+                    // modern clients only receive them on a subscription.
+                    // Only modern requests carry the protocol version in `_meta`.
+                    if req_clone.meta.protocol_version().is_none() {
+                        eprintln!("Sending tools/list_changed notification");
+                        if let Err(e) = req_clone
+                            .peer
+                            .send_notification(ServerNotification::ToolListChangedNotification(
+                                ToolListChangedNotification::default(),
+                            ))
+                            .await
+                        {
+                            eprintln!("Failed to send notification: {:?}", e);
+                        }
                     }
                 }
                 Ok(res)
@@ -499,9 +541,10 @@ impl ServerHandler for DynamicProxy {
                         let response_json = serde_json::to_string_pretty(&validation_result)
                             .unwrap_or_else(|_| "{}".to_string());
 
-                        return Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                        return Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(
                             response_json,
-                        )]));
+                        )])
+                        .into());
                     }
                 }
                 Err(e)
@@ -547,11 +590,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_http(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let ct = tokio_util::sync::CancellationToken::new();
 
+    // MCP 2026-07-28 requests are served statelessly, with a new handler per
+    // request, so the server state (dynamic tools, log level) must be shared
+    // rather than created by the factory.
+    let handler = FailingMcpServer::new();
     let service = StreamableHttpService::new(
-        move || {
-            let handler = FailingMcpServer::new();
-            Ok(DynamicProxy { inner: handler })
-        },
+        move || Ok(DynamicProxy { inner: handler.clone() }),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default().with_cancellation_token(ct.child_token()),
     );
@@ -591,8 +635,8 @@ mod tests {
         //   "mimeType": "image/png",
         //   "annotations": { ... }
         // }
-        use rmcp::model::Content;
-        let content = Content::image("dGVzdA==", "image/png");
+        use rmcp::model::ContentBlock;
+        let content = ContentBlock::image("dGVzdA==", "image/png");
         let json = serde_json::to_value(&content).unwrap();
 
         assert_eq!(json.get("type").unwrap(), "image");
@@ -603,10 +647,14 @@ mod tests {
         assert!(json.get("annotations").is_none());
 
         // Test with annotations
-        use rmcp::model::Role;
-        let content_with_annotations = Content::image("dGVzdA==", "image/png")
-            .with_audience(vec![Role::User])
-            .with_priority(0.9);
+        use rmcp::model::{Annotations, ImageContent, Role};
+        let content_with_annotations = ContentBlock::Image(
+            ImageContent::new("dGVzdA==", "image/png").with_annotations(
+                Annotations::default()
+                    .with_audience(vec![Role::User])
+                    .with_priority(0.9),
+            ),
+        );
         let json_annotated = serde_json::to_value(&content_with_annotations).unwrap();
 
         assert_eq!(json_annotated.get("type").unwrap(), "image");
@@ -1114,10 +1162,10 @@ mod tests {
     fn test_mixed_content_response_format() {
         // Verify the mixed content output matches MCP spec:
         // Each item in the content array should be either a text or image content block
-        use rmcp::model::Content;
+        use rmcp::model::ContentBlock;
 
-        let text = Content::text("Hello");
-        let image = Content::image("dGVzdA==", "image/png");
+        let text = ContentBlock::text("Hello");
+        let image = ContentBlock::image("dGVzdA==", "image/png");
 
         let result = CallToolResult::success(vec![text, image]);
         let json = serde_json::to_value(&result).unwrap();
