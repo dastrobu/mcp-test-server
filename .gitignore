@@ -21,3 +21,6 @@ Thumbs.db
 # Debug
 debug/
 input.txt
+
+# Snapshot builds (scripts/snapshot.sh)
+/snapshots
